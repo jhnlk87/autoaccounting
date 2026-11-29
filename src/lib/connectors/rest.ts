@@ -71,7 +71,7 @@ export function vismaConnector(config: ConnectorConfig): AccountingConnector {
     provider: "visma",
     label: "Visma Spiris",
     config,
-    defaultBaseUrl: "https://api.visma.se/api",
+    defaultBaseUrl: "https://eaccountingapi.vismaonline.com/v2",
     defaultPaths: {
       status: "/company",
       accounts: "/accounts",
