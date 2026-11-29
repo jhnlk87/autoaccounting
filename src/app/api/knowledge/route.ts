@@ -3,25 +3,24 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { knowledge } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 import { embedKnowledge } from "@/lib/ai/rag";
 
 export async function GET(request: Request) {
-  try {
+  return withUser(async (user) => {
     const url = new URL(request.url);
     const kind = url.searchParams.get("kind");
     const rows = await db
       .select()
       .from(knowledge)
+      .where(eq(knowledge.userId, user.id))
       .orderBy(desc(knowledge.createdAt))
       .limit(200);
     const filtered = kind && kind !== "all" ? rows.filter((r) => r.kind === kind) : rows;
     return NextResponse.json(
       filtered.map(({ embedding, ...row }) => ({ ...row, hasEmbedding: Boolean(embedding) })),
     );
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 const createSchema = z.object({
@@ -37,11 +36,12 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, createSchema);
     const id = crypto.randomUUID();
     await db.insert(knowledge).values({
       id,
+      userId: user.id,
       kind: body.kind,
       title: body.title,
       body: body.body,
@@ -52,10 +52,8 @@ export async function POST(request: Request) {
       tags: body.tags,
       sourceDocumentId: body.sourceDocumentId ?? null,
     });
-    await embedKnowledge(id);
+    await embedKnowledge(user.id, id);
     const [created] = await db.select().from(knowledge).where(eq(knowledge.id, id)).limit(1);
     return NextResponse.json(created, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

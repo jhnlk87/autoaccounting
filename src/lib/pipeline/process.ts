@@ -74,14 +74,14 @@ function linesFromExtraction(extraction: Extraction, planType: BookingPlan["type
   ];
 }
 
-async function findVendor(extraction: Extraction): Promise<{
-  externalId?: string;
-  name: string;
-}> {
+async function findVendor(
+  userId: string,
+  extraction: Extraction,
+): Promise<{ externalId?: string; name: string }> {
   const name = extraction.vendor?.name?.trim() ?? "";
   if (!name) return { name: "Okänd leverantör" };
 
-  const rows = await db.select().from(vendors);
+  const rows = await db.select().from(vendors).where(eq(vendors.userId, userId));
   const match = rows.find((v) => {
     const candidate = v.name.toLowerCase();
     const target = name.toLowerCase();
@@ -90,13 +90,20 @@ async function findVendor(extraction: Extraction): Promise<{
   return { name, externalId: match?.externalId ?? undefined };
 }
 
-export async function processDocument(documentId: string): Promise<ProcessResult> {
-  const [doc] = await db.select().from(documents).where(eq(documents.id, documentId)).limit(1);
+export async function processDocument(
+  userId: string,
+  documentId: string,
+): Promise<ProcessResult> {
+  const [doc] = await db
+    .select()
+    .from(documents)
+    .where(and(eq(documents.id, documentId), eq(documents.userId, userId)))
+    .limit(1);
   if (!doc) {
     return { documentId, status: "failed", message: "Document not found" };
   }
 
-  const provider = await resolveProvider();
+  const provider = await resolveProvider(userId);
   if (!provider) {
     await db
       .update(documents)
@@ -117,6 +124,7 @@ export async function processDocument(documentId: string): Promise<ProcessResult
   let extraction: Extraction;
   try {
     const outcome = await extractDocument({
+      userId,
       provider,
       filePath: doc.storagePath,
       mimeType: doc.mimeType,
@@ -129,7 +137,7 @@ export async function processDocument(documentId: string): Promise<ProcessResult
       .update(documents)
       .set({ status: "failed", error: message, updatedAt: new Date() })
       .where(eq(documents.id, documentId));
-    await logActivity("error", "extract_failed", message, "document", documentId);
+    await logActivity(userId, "error", "extract_failed", message, "document", documentId);
     return { documentId, status: "failed", message };
   }
 
@@ -154,7 +162,7 @@ export async function processDocument(documentId: string): Promise<ProcessResult
     );
   }
 
-  const vendor = await findVendor(extraction);
+  const vendor = await findVendor(userId, extraction);
   const plan: BookingPlan = {
     type: docTypeToBookingType(extraction.documentType),
     vendorName: vendor.name,
@@ -168,7 +176,7 @@ export async function processDocument(documentId: string): Promise<ProcessResult
     reference: extraction.ocrReference ?? undefined,
   };
 
-  const rules = await rulesFor(vendor.name, extraction.documentType);
+  const rules = await rulesFor(userId, vendor.name, extraction.documentType);
   const { plan: finalPlan, applied } = applyLearnedRules(plan, rules);
 
   await db
@@ -199,6 +207,7 @@ export async function processDocument(documentId: string): Promise<ProcessResult
       .set({ status: "needs_review", updatedAt: new Date() })
       .where(eq(documents.id, documentId));
     await logActivity(
+      userId,
       "warn",
       "needs_review",
       `${doc.fileName} was read with ${extraction.confidence}% confidence and needs a look`,
@@ -213,15 +222,16 @@ export async function processDocument(documentId: string): Promise<ProcessResult
     };
   }
 
-  return postDocument(documentId, finalPlan, extraction);
+  return postDocument(userId, documentId, finalPlan, extraction);
 }
 
 export async function postDocument(
+  userId: string,
   documentId: string,
   plan: BookingPlan,
   extraction?: Extraction,
 ): Promise<ProcessResult> {
-  const target = await pickConnector();
+  const target = await pickConnector(userId);
   if (!target) {
     await db
       .update(documents)
@@ -238,6 +248,7 @@ export async function postDocument(
   const bookingId = crypto.randomUUID();
   await db.insert(bookings).values({
     id: bookingId,
+    userId,
     documentId,
     connectorId: target.id,
     status: "pending",
@@ -291,6 +302,7 @@ export async function postDocument(
       .set({ status: "posted", error: null, updatedAt: new Date() })
       .where(eq(documents.id, documentId));
     await logActivity(
+      userId,
       "success",
       "booked",
       `${plan.vendorName} ${plan.invoiceNumber ?? ""} posted to ${target.name}`,
@@ -327,17 +339,19 @@ export async function postDocument(
       .update(documents)
       .set({ status: "failed", error: message, updatedAt: new Date() })
       .where(eq(documents.id, documentId));
-    await logActivity("error", "booking_failed", message, "document", documentId, { bookingId });
+    await logActivity(userId, "error", "booking_failed", message, "document", documentId, {
+      bookingId,
+    });
     return { documentId, status: "failed", message, bookingId, extraction };
   }
 }
 
 /** The connector that receives new bookings. */
-async function pickConnector(): Promise<Connector | null> {
+async function pickConnector(userId: string): Promise<Connector | null> {
   const rows = await db
     .select()
     .from(connectors)
-    .where(and(eq(connectors.enabled, true)));
+    .where(and(eq(connectors.userId, userId), eq(connectors.enabled, true)));
   if (rows.length === 0) return null;
   const withStatus = rows.find((r) => r.status === "ok");
   return withStatus ?? rows[0];

@@ -1,4 +1,5 @@
 import { relations, sql } from "drizzle-orm";
+import { user } from "./auth-schema";
 import {
   bigint,
   boolean,
@@ -16,6 +17,7 @@ export const sources = pgTable(
   "sources",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     kind: text("kind").notNull(), // folder | email | upload | manual
     description: text("description"),
@@ -35,6 +37,7 @@ export const documents = pgTable(
   "documents",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     sourceId: text("source_id").references(() => sources.id, { onDelete: "set null" }),
     fileName: text("file_name").notNull(),
     mimeType: text("mime_type").notNull(),
@@ -96,6 +99,7 @@ export const connectors = pgTable(
   "connectors",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     provider: text("provider").notNull(), // fortnox | speedledger | bookio | visma | mcp
     baseUrl: text("base_url"),
@@ -116,6 +120,7 @@ export const accounts = pgTable(
   "accounts",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     connectorId: text("connector_id").references(() => connectors.id, { onDelete: "cascade" }),
     code: text("code").notNull(),
     name: text("name").notNull(),
@@ -132,6 +137,7 @@ export const vendors = pgTable(
   "vendors",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     connectorId: text("connector_id").references(() => connectors.id, { onDelete: "cascade" }),
     externalId: text("external_id"),
     name: text("name").notNull(),
@@ -148,6 +154,7 @@ export const bookings = pgTable(
   "bookings",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     documentId: text("document_id")
       .notNull()
       .references(() => documents.id, { onDelete: "cascade" }),
@@ -196,6 +203,7 @@ export const knowledge = pgTable(
   "knowledge",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     kind: text("kind").notNull(), // rule | vendor_rule | correction | example | account_map
     title: text("title").notNull(),
     body: text("body").notNull(),
@@ -221,6 +229,7 @@ export const aiProviders = pgTable(
   "ai_providers",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(), // openai | anthropic | openrouter | ollama | custom
     label: text("label").notNull(),
     baseUrl: text("base_url"),
@@ -241,6 +250,7 @@ export const activityLog = pgTable(
   "activity_log",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     level: text("level").notNull().default("info"), // info | warn | error | success
     action: text("action").notNull(),
     entityType: text("entity_type"),

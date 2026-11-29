@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { requireUser, UnauthorizedError, type CurrentUser } from "./session";
 
 export function ok<T>(data: T, init?: ResponseInit): NextResponse {
   return NextResponse.json(data, init);
@@ -53,7 +54,24 @@ export class ApiError extends Error {
 }
 
 export function handleError(error: unknown): NextResponse {
+  if (error instanceof UnauthorizedError) return fail(error.message, 401);
   if (error instanceof ApiError) return fail(error.message, error.status);
   const message = error instanceof Error ? error.message : "Something went wrong";
   return fail(message, 500);
 }
+
+/**
+ * Runs a route handler for the signed-in user only. Signed-out callers get a
+ * 401 with a message they can act on.
+ */
+export async function withUser(
+  handler: (user: CurrentUser) => Promise<NextResponse>,
+): Promise<NextResponse> {
+  try {
+    const user = await requireUser();
+    return await handler(user);
+  } catch (error) {
+    return handleError(error);
+  }
+}
+

@@ -38,7 +38,7 @@ async function folderCandidates(dir: string): Promise<string[]> {
  * Walks a watched folder and registers every document that is not yet known.
  * Files are copied into the app storage so the original folder stays intact.
  */
-export async function scanFolder(source: Source): Promise<ScanResult> {
+export async function scanFolder(userId: string, source: Source): Promise<ScanResult> {
   const config = source.config as { path?: string; extensions?: string[] };
   const dir = config.path;
   if (!dir) {
@@ -67,7 +67,7 @@ export async function scanFolder(source: Source): Promise<ScanResult> {
       const [existing] = await db
         .select({ id: documents.id })
         .from(documents)
-        .where(eq(documents.checksum, hash))
+        .where(and(eq(documents.checksum, hash), eq(documents.userId, userId)))
         .limit(1);
       if (existing) {
         result.skipped += 1;
@@ -76,6 +76,7 @@ export async function scanFolder(source: Source): Promise<ScanResult> {
       const stored = await storeFile(path.basename(file), buffer, mimeFor(file));
       await db.insert(documents).values({
         id: crypto.randomUUID(),
+        userId,
         sourceId: source.id,
         fileName: path.basename(file),
         mimeType: mimeFor(file),
@@ -105,7 +106,7 @@ export async function scanFolder(source: Source): Promise<ScanResult> {
  * Pulls invoice attachments from a mailbox over IMAP. Attachments are stored
  * and registered as documents, the same way as files from a folder.
  */
-export async function scanMailbox(source: Source): Promise<ScanResult> {
+export async function scanMailbox(userId: string, source: Source): Promise<ScanResult> {
   const config = source.config as {
     host?: string;
     port?: number;
@@ -148,7 +149,7 @@ export async function scanMailbox(source: Source): Promise<ScanResult> {
           const [existing] = await db
             .select({ id: documents.id })
             .from(documents)
-            .where(eq(documents.checksum, hash))
+            .where(and(eq(documents.checksum, hash), eq(documents.userId, userId)))
             .limit(1);
           if (existing) {
             result.skipped += 1;
@@ -157,6 +158,7 @@ export async function scanMailbox(source: Source): Promise<ScanResult> {
           const stored = await storeFile(attachment.fileName, attachment.content, attachment.mimeType);
           await db.insert(documents).values({
             id: crypto.randomUUID(),
+            userId,
             sourceId: source.id,
             fileName: attachment.fileName,
             mimeType: attachment.mimeType,
@@ -233,14 +235,18 @@ function collectAttachments(raw: Buffer, subject: string): RawAttachment[] {
   return out;
 }
 
-export async function listSources(): Promise<Source[]> {
-  return db.select().from(sources).orderBy(sources.createdAt);
+export async function listSources(userId: string): Promise<Source[]> {
+  return db
+    .select()
+    .from(sources)
+    .where(eq(sources.userId, userId))
+    .orderBy(sources.createdAt);
 }
 
-export async function sourceDocuments(sourceId: string) {
+export async function sourceDocuments(userId: string, sourceId: string) {
   return db
     .select()
     .from(documents)
-    .where(and(eq(documents.sourceId, sourceId)))
+    .where(and(eq(documents.userId, userId), eq(documents.sourceId, sourceId)))
     .orderBy(documents.createdAt);
 }

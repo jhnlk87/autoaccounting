@@ -1,15 +1,19 @@
+import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { sources } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function GET() {
-  try {
-    return NextResponse.json(await db.select().from(sources).orderBy(sources.createdAt));
-  } catch (error) {
-    return handleError(error);
-  }
+  return withUser(async (user) => {
+    const rows = await db
+      .select()
+      .from(sources)
+      .where(eq(sources.userId, user.id))
+      .orderBy(sources.createdAt);
+    return NextResponse.json(rows);
+  });
 }
 
 const createSchema = z.object({
@@ -20,11 +24,12 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, createSchema);
     const id = crypto.randomUUID();
     await db.insert(sources).values({
       id,
+      userId: user.id,
       name: body.name,
       kind: body.kind,
       description: body.description ?? null,
@@ -32,7 +37,5 @@ export async function POST(request: Request) {
       enabled: true,
     });
     return NextResponse.json({ id }, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

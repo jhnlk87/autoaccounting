@@ -95,12 +95,16 @@ function extractDescriptionPattern(body: string): RegExp | null {
 
 /** Fetches the learned rules that apply to a vendor and document type. */
 export async function rulesFor(
+  userId: string,
   vendorName: string,
   docType: string,
 ): Promise<
   { vendorPattern?: string | null; docType?: string | null; account?: string | null; costCenter?: string | null; body: string }[]
 > {
-  const rows = await db.select().from(knowledge).where(eq(knowledge.kind, "rule"));  return rows
+  const rows = await db
+    .select()
+    .from(knowledge)
+    .where(and(eq(knowledge.userId, userId), eq(knowledge.kind, "rule")));  return rows
     .filter((row) => {
       if (row.docType && row.docType !== docType) return false;
       if (!row.vendorPattern) return true;
@@ -116,6 +120,7 @@ export async function rulesFor(
 }
 
 export async function logActivity(
+  userId: string,
   level: "info" | "warn" | "error" | "success",
   action: string,
   message: string,
@@ -125,6 +130,7 @@ export async function logActivity(
 ): Promise<void> {
   await db.insert(activityLog).values({
     id: crypto.randomUUID(),
+    userId,
     level,
     action,
     message,

@@ -15,6 +15,13 @@
       "when": 1795967412567,
       "tag": "0001_first_the_stranger",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795976942392,
+      "tag": "0002_gorgeous_rhino",
+      "breakpoints": true
     }
   ]
 }

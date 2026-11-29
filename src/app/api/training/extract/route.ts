@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { handleError } from "@/lib/api";
+import { withUser } from "@/lib/api";
 import { resolveProvider } from "@/lib/ai/settings";
 import { extractDocument } from "@/lib/pipeline/extract";
 import { mimeFor, storeFile } from "@/lib/storage";
@@ -9,11 +9,11 @@ import { mimeFor, storeFile } from "@/lib/storage";
  * training screen where a human checks whether the agent understood a case.
  */
 export async function POST(request: Request) {
-  try {
-    const provider = await resolveProvider();
+  return withUser(async (user) => {
+    const provider = await resolveProvider(user.id);
     if (!provider) {
       return NextResponse.json(
-        { error: "No AI provider configured. Add one under Settings first." },
+        { error: "Ingen AI-modell är inställd. Lägg till en under Inställningar först." },
         { status: 400 },
       );
     }
@@ -21,7 +21,7 @@ export async function POST(request: Request) {
     const form = await request.formData();
     const file = form.get("file");
     if (!(file instanceof File)) {
-      return NextResponse.json({ error: "No file was uploaded" }, { status: 400 });
+      return NextResponse.json({ error: "Ingen fil laddades upp" }, { status: 400 });
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
@@ -30,6 +30,7 @@ export async function POST(request: Request) {
 
     const stored = await storeFile(`training-${fileName}`, buffer, mimeType);
     const outcome = await extractDocument({
+      userId: user.id,
       provider,
       filePath: stored.path,
       mimeType,
@@ -44,7 +45,5 @@ export async function POST(request: Request) {
         kind: k.kind,
       })),
     });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

@@ -1,4 +1,4 @@
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { knowledge, type Knowledge } from "@/lib/schema";
 import { embed } from "./providers";
@@ -40,6 +40,7 @@ export function cosine(a: number[], b: number[]): number {
 }
 
 export interface RetrievalQuery {
+  userId: string;
   text: string;
   vendor?: string | null;
   docType?: string | null;
@@ -51,12 +52,15 @@ export interface RetrievalQuery {
  * scoring otherwise. Rules about the same vendor always outrank generic ones.
  */
 export async function retrieve(query: RetrievalQuery): Promise<Knowledge[]> {
-  const rows = await db.select().from(knowledge);
+  const rows = await db
+    .select()
+    .from(knowledge)
+    .where(eq(knowledge.userId, query.userId));
   if (rows.length === 0) return [];
 
   const limit = query.limit ?? 8;
   let semantic: number[] | null = null;
-  const provider = await resolveProvider();
+  const provider = await resolveProvider(query.userId);
   if (provider) {
     try {
       const vectors = await embed(provider, [query.text]);
@@ -89,10 +93,14 @@ export async function retrieve(query: RetrievalQuery): Promise<Knowledge[]> {
 }
 
 /** Attaches an embedding to a knowledge row so later retrievals can use it. */
-export async function embedKnowledge(id: string): Promise<void> {
-  const [row] = await db.select().from(knowledge).where(eq(knowledge.id, id)).limit(1);
+export async function embedKnowledge(userId: string, id: string): Promise<void> {
+  const [row] = await db
+    .select()
+    .from(knowledge)
+    .where(and(eq(knowledge.id, id), eq(knowledge.userId, userId)))
+    .limit(1);
   if (!row) return;
-  const provider = await resolveProvider();
+  const provider = await resolveProvider(userId);
   if (!provider) return;
   try {
     const vectors = await embed(provider, [`${row.title}\n${row.body}`]);
@@ -104,14 +112,19 @@ export async function embedKnowledge(id: string): Promise<void> {
   }
 }
 
-export async function recordHit(ids: string[]): Promise<void> {
+export async function recordHit(userId: string, ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   await db
     .update(knowledge)
     .set({ hits: sql`${knowledge.hits} + 1` })
-    .where(sql`${knowledge.id} = ANY(${ids})`);
+    .where(and(eq(knowledge.userId, userId), sql`${knowledge.id} = ANY(${ids})`));
 }
 
-export async function recentKnowledge(limit = 50): Promise<Knowledge[]> {
-  return db.select().from(knowledge).orderBy(desc(knowledge.createdAt)).limit(limit);
+export async function recentKnowledge(userId: string, limit = 50): Promise<Knowledge[]> {
+  return db
+    .select()
+    .from(knowledge)
+    .where(eq(knowledge.userId, userId))
+    .orderBy(desc(knowledge.createdAt))
+    .limit(limit);
 }

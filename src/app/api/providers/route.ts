@@ -1,12 +1,17 @@
+import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { aiProviders } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function GET() {
-  try {
-    const rows = await db.select().from(aiProviders).orderBy(aiProviders.createdAt);
+  return withUser(async (user) => {
+    const rows = await db
+      .select()
+      .from(aiProviders)
+      .where(eq(aiProviders.userId, user.id))
+      .orderBy(aiProviders.createdAt);
     return NextResponse.json(
       rows.map((row) => ({
         id: row.id,
@@ -20,9 +25,7 @@ export async function GET() {
         hasKey: Boolean(row.apiKey),
       })),
     );
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 const createSchema = z.object({
@@ -36,16 +39,23 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, createSchema);
     const id = crypto.randomUUID();
-    const existing = await db.select({ id: aiProviders.id }).from(aiProviders);
+    const existing = await db
+      .select({ id: aiProviders.id })
+      .from(aiProviders)
+      .where(eq(aiProviders.userId, user.id));
     const isDefault = body.isDefault ?? existing.length === 0;
     if (isDefault) {
-      await db.update(aiProviders).set({ isDefault: false });
+      await db
+        .update(aiProviders)
+        .set({ isDefault: false })
+        .where(eq(aiProviders.userId, user.id));
     }
     await db.insert(aiProviders).values({
       id,
+      userId: user.id,
       provider: body.provider,
       label: body.label,
       baseUrl: body.baseUrl ?? null,
@@ -56,7 +66,5 @@ export async function POST(request: Request) {
       isDefault,
     });
     return NextResponse.json({ id }, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

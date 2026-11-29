@@ -1,14 +1,18 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { bookings, documentLines, documents } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
-    const [doc] = await db.select().from(documents).where(eq(documents.id, id)).limit(1);
+    const [doc] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, id), eq(documents.userId, user.id)))
+      .limit(1);
     if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404 });
     const lines = await db.select().from(documentLines).where(eq(documentLines.documentId, id));
     const docBookings = await db
@@ -17,9 +21,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       .where(eq(bookings.documentId, id))
       .orderBy(bookings.createdAt);
     return NextResponse.json({ ...doc, lines, bookings: docBookings });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 const patchSchema = z.object({
@@ -50,9 +52,16 @@ const patchSchema = z.object({
 });
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
     const body = await parseBody(request, patchSchema);
+
+    const [existing] = await db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(and(eq(documents.id, id), eq(documents.userId, user.id)))
+      .limit(1);
+    if (!existing) return NextResponse.json({ error: "Document not found" }, { status: 404 });
 
     const { lines, ...documentFields } = body;
     const update: Record<string, unknown> = { ...documentFields, updatedAt: new Date() };
@@ -82,7 +91,5 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     await db.update(documents).set(update).where(eq(documents.id, id));
     const [updated] = await db.select().from(documents).where(eq(documents.id, id)).limit(1);
     return NextResponse.json(updated);
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

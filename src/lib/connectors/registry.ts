@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { connectors, type Connector } from "@/lib/schema";
 import { mcpConnector } from "./mcp";
@@ -36,11 +36,15 @@ export function buildConnector(row: Connector, appOrigin?: string): AccountingCo
 }
 
 
-export async function getConnectors(): Promise<Connector[]> {
-  return db.select().from(connectors);
+export async function getConnectors(userId: string): Promise<Connector[]> {
+  return db.select().from(connectors).where(eq(connectors.userId, userId));
 }
 
-export async function getConnector(id: string): Promise<Connector | null> {
-  const [row] = await db.select().from(connectors).where(eq(connectors.id, id)).limit(1);
+export async function getConnector(userId: string, id: string): Promise<Connector | null> {
+  const [row] = await db
+    .select()
+    .from(connectors)
+    .where(and(eq(connectors.userId, userId), eq(connectors.id, id)))
+    .limit(1);
   return row ?? null;
 }

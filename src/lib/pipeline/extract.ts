@@ -1,11 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { chat, parseJson, type ChatMessage, type ProviderConfig } from "@/lib/ai/providers";
 import { retrieve, recordHit } from "@/lib/ai/rag";
+import { eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { accounts, knowledge, type Knowledge } from "@/lib/schema";
 import { extractionSchema, type Extraction } from "./types";
 
 export interface ExtractOptions {
+  userId: string;
   provider: ProviderConfig;
   filePath: string;
   mimeType: string;
@@ -91,14 +93,18 @@ export async function extractDocument(options: ExtractOptions): Promise<Extracti
 
   const accountList =
     options.accountList ??
-    (await db.select({ code: accounts.code, name: accounts.name, type: accounts.type }).from(accounts));
+    (await db
+      .select({ code: accounts.code, name: accounts.name, type: accounts.type })
+      .from(accounts)
+      .where(eq(accounts.userId, options.userId)));
 
   const vendorHint = options.fileName;
   const relevant = await retrieve({
+    userId: options.userId,
     text: `${vendorHint}\n${text.slice(0, 4000)}`,
     limit: 8,
   });
-  await recordHit(relevant.map((k) => k.id));
+  await recordHit(options.userId, relevant.map((k) => k.id));
 
   const messages: ChatMessage[] = [
     { role: "system", parts: [{ type: "text", text: SYSTEM_PROMPT }] },

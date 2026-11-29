@@ -1,13 +1,18 @@
+import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { connectors } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 import { providerLabels } from "@/lib/connectors/registry";
 
 export async function GET() {
-  try {
-    const rows = await db.select().from(connectors).orderBy(connectors.createdAt);
+  return withUser(async (user) => {
+    const rows = await db
+      .select()
+      .from(connectors)
+      .where(eq(connectors.userId, user.id))
+      .orderBy(connectors.createdAt);
     return NextResponse.json(
       rows.map((row) => ({
         ...row,
@@ -19,9 +24,7 @@ export async function GET() {
         ),
       })),
     );
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 const createSchema = z.object({
@@ -32,21 +35,20 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, createSchema);
     const id = crypto.randomUUID();
     await db.insert(connectors).values({
       id,
+      userId: user.id,
       name: body.name,
       provider: body.provider,
       baseUrl: body.baseUrl ?? null,
       config: body.config,
       enabled: true,
       status: "unknown",
-      statusMessage: "Not checked yet",
+      statusMessage: "Inte kontrollerad ännu",
     });
     return NextResponse.json({ id }, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

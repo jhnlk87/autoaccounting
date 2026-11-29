@@ -1,8 +1,8 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { documentLines, documents } from "@/lib/schema";
-import { handleError } from "@/lib/api";
+import { withUser } from "@/lib/api";
 import { postDocument } from "@/lib/pipeline/process";
 import { logActivity } from "@/lib/pipeline/booking-plan";
 
@@ -11,14 +11,19 @@ import { logActivity } from "@/lib/pipeline/booking-plan";
  * from the stored lines, so the edits made in the UI are what gets sent.
  */
 export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
-    const [doc] = await db.select().from(documents).where(eq(documents.id, id)).limit(1);
+    const [doc] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, id), eq(documents.userId, user.id)))
+      .limit(1);
     if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404 });
 
     const lines = await db.select().from(documentLines).where(eq(documentLines.documentId, id));
 
     const result = await postDocument(
+      user.id,
       id,
       {
         type:
@@ -51,15 +56,14 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
 
     if (result.status === "posted") {
       await logActivity(
+        user.id,
         "success",
         "booked_by_hand",
-        `${doc.fileName} posted after review`,
+        `${doc.fileName} bokförd efter granskning`,
         "document",
         id,
       );
     }
     return NextResponse.json(result, { status: result.status === "failed" ? 500 : 200 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

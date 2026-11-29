@@ -1,11 +1,11 @@
-import { desc, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { activityLog, aiProviders, bookings, connectors, documents, sources } from "@/lib/schema";
-import { handleError } from "@/lib/api";
+import { withUser } from "@/lib/api";
 
 export async function GET() {
-  try {
+  return withUser(async (user) => {
     const [counts] = await db
       .select({
         total: sql<number>`count(*)::int`,
@@ -14,7 +14,8 @@ export async function GET() {
         failed: sql<number>`count(*) filter (where status = 'failed')::int`,
         newDocs: sql<number>`count(*) filter (where status = 'new')::int`,
       })
-      .from(documents);
+      .from(documents)
+      .where(eq(documents.userId, user.id));
 
     const [bookingCounts] = await db
       .select({
@@ -23,7 +24,8 @@ export async function GET() {
         failed: sql<number>`count(*) filter (where status = 'failed')::int`,
         pending: sql<number>`count(*) filter (where status = 'pending')::int`,
       })
-      .from(bookings);
+      .from(bookings)
+      .where(eq(bookings.userId, user.id));
 
     const recentDocuments = await db
       .select({
@@ -37,6 +39,7 @@ export async function GET() {
         createdAt: documents.createdAt,
       })
       .from(documents)
+      .where(eq(documents.userId, user.id))
       .orderBy(desc(documents.createdAt))
       .limit(8);
 
@@ -52,7 +55,7 @@ export async function GET() {
       })
       .from(bookings)
       .leftJoin(documents, sql`${bookings.documentId} = ${documents.id}`)
-      .where(sql`${bookings.status} = 'failed'`)
+      .where(and(eq(bookings.userId, user.id), sql`${bookings.status} = 'failed'`))
       .orderBy(desc(bookings.createdAt))
       .limit(10);
 
@@ -68,19 +71,34 @@ export async function GET() {
         docType: documents.docType,
       })
       .from(documents)
-      .where(sql`${documents.status} in ('needs_review', 'failed')`)
+      .where(
+        and(
+          eq(documents.userId, user.id),
+          sql`${documents.status} in ('needs_review', 'failed')`,
+        ),
+      )
       .orderBy(desc(documents.updatedAt))
       .limit(10);
 
     const activity = await db
       .select()
       .from(activityLog)
+      .where(eq(activityLog.userId, user.id))
       .orderBy(desc(activityLog.createdAt))
       .limit(15);
 
-    const sourceRows = await db.select().from(sources);
-    const connectorRows = await db.select().from(connectors);
-    const providerRows = await db.select().from(aiProviders);
+    const sourceRows = await db
+      .select()
+      .from(sources)
+      .where(eq(sources.userId, user.id));
+    const connectorRows = await db
+      .select()
+      .from(connectors)
+      .where(eq(connectors.userId, user.id));
+    const providerRows = await db
+      .select()
+      .from(aiProviders)
+      .where(eq(aiProviders.userId, user.id));
 
     const volume = await db
       .select({
@@ -89,7 +107,12 @@ export async function GET() {
         count: sql<number>`count(*)::int`,
       })
       .from(documents)
-      .where(sql`${documents.createdAt} > now() - interval '30 days'`)
+      .where(
+        and(
+          eq(documents.userId, user.id),
+          sql`${documents.createdAt} > now() - interval '30 days'`,
+        ),
+      )
       .groupBy(sql`to_char(${documents.createdAt}, 'YYYY-MM-DD')`)
       .orderBy(sql`to_char(${documents.createdAt}, 'YYYY-MM-DD')`);
 
@@ -125,7 +148,5 @@ export async function GET() {
       })),
       volume,
     });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

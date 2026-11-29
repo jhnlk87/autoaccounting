@@ -1,8 +1,8 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { documents } from "@/lib/schema";
-import { handleError } from "@/lib/api";
+import { withUser } from "@/lib/api";
 import { mimeFor, storeFile } from "@/lib/storage";
 
 const maxSize = 20 * 1024 * 1024;
@@ -11,7 +11,7 @@ const maxSize = 20 * 1024 * 1024;
  * Receives a receipt photographed with the phone scanner or uploaded by hand.
  */
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const form = await request.formData();
     const file = form.get("file");
     if (!(file instanceof File)) {
@@ -31,7 +31,7 @@ export async function POST(request: Request) {
     const [existing] = await db
       .select({ id: documents.id })
       .from(documents)
-      .where(eq(documents.checksum, stored.checksum))
+      .where(and(eq(documents.checksum, stored.checksum), eq(documents.userId, user.id)))
       .limit(1);
     if (existing) {
       return NextResponse.json({ id: existing.id, duplicate: true });
@@ -40,6 +40,7 @@ export async function POST(request: Request) {
     const id = crypto.randomUUID();
     await db.insert(documents).values({
       id,
+      userId: user.id,
       sourceId,
       fileName,
       mimeType,
@@ -49,7 +50,5 @@ export async function POST(request: Request) {
       status: "new",
     });
     return NextResponse.json({ id, duplicate: false }, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

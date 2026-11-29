@@ -5,6 +5,6 @@ export default defineConfig({
   dialect: "postgresql",
   out: "./drizzle",
   dbCredentials: { url: process.env.DATABASE_URL! },
-  schema: "./src/lib/schema.ts",
+  schema: ["./src/lib/schema.ts", "./src/lib/auth-schema.ts"],
   casing: "snake_case",
 });

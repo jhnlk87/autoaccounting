@@ -1,12 +1,12 @@
-import { desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { documentLines, documents } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function GET(request: Request) {
-  try {
+  return withUser(async (user) => {
     const url = new URL(request.url);
     const status = url.searchParams.get("status");
     const limit = Number(url.searchParams.get("limit") ?? 100);
@@ -14,6 +14,7 @@ export async function GET(request: Request) {
     const rows = await db
       .select()
       .from(documents)
+      .where(eq(documents.userId, user.id))
       .orderBy(desc(documents.createdAt))
       .limit(limit);
 
@@ -29,9 +30,7 @@ export async function GET(request: Request) {
         lines: lines.filter((l) => l.documentId === doc.id),
       })),
     );
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 const createSchema = z.object({
@@ -44,12 +43,12 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, createSchema);
     const [existing] = await db
       .select({ id: documents.id })
       .from(documents)
-      .where(eq(documents.checksum, body.checksum))
+      .where(and(eq(documents.checksum, body.checksum), eq(documents.userId, user.id)))
       .limit(1);
     if (existing) {
       return NextResponse.json({ id: existing.id, duplicate: true }, { status: 200 });
@@ -57,6 +56,7 @@ export async function POST(request: Request) {
     const id = crypto.randomUUID();
     await db.insert(documents).values({
       id,
+      userId: user.id,
       fileName: body.fileName,
       mimeType: body.mimeType,
       storagePath: body.storagePath,
@@ -66,7 +66,5 @@ export async function POST(request: Request) {
       status: "new",
     });
     return NextResponse.json({ id, duplicate: false }, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

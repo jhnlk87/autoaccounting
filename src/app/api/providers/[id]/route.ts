@@ -1,12 +1,12 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { aiProviders } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
     const body = await parseBody(
       request,
@@ -21,22 +21,26 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       }),
     );
     if (body.isDefault) {
-      await db.update(aiProviders).set({ isDefault: false });
+      await db
+        .update(aiProviders)
+        .set({ isDefault: false })
+        .where(eq(aiProviders.userId, user.id));
     }
-    await db.update(aiProviders).set(body).where(eq(aiProviders.id, id));
+    await db
+      .update(aiProviders)
+      .set(body)
+      .where(and(eq(aiProviders.id, id), eq(aiProviders.userId, user.id)));
     const [updated] = await db.select().from(aiProviders).where(eq(aiProviders.id, id)).limit(1);
     return NextResponse.json({ ...updated, apiKey: undefined, hasKey: Boolean(updated?.apiKey) });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
-export async function DELETE(_request: Request, context: { params: Promise< { id: string }> }) {
-  try {
+export async function DELETE(_request: Request, context: { params: Promise<{ id: string }> }) {
+  return withUser(async (user) => {
     const { id } = await context.params;
-    await db.delete(aiProviders).where(eq(aiProviders.id, id));
+    await db
+      .delete(aiProviders)
+      .where(and(eq(aiProviders.id, id), eq(aiProviders.userId, user.id)));
     return NextResponse.json({ ok: true });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

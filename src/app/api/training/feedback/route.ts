@@ -1,9 +1,9 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { documents, knowledge } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 import { embedKnowledge } from "@/lib/ai/rag";
 import { logActivity } from "@/lib/pipeline/booking-plan";
 
@@ -24,40 +24,47 @@ const schema = z.object({
  * retrieve these rules and feeds them to the model.
  */
 export async function POST(request: Request) {
-  try {
+  return withUser(async (user) => {
     const body = await parseBody(request, schema);
-    const [doc] = await db.select().from(documents).where(eq(documents.id, body.documentId)).limit(1);
+    const [doc] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, body.documentId), eq(documents.userId, user.id)))
+      .limit(1);
+    if (!doc) {
+      return NextResponse.json({ error: "Dokumentet hittades inte" }, { status: 404 });
+    }
 
     const title = body.vendorPattern
       ? `${body.vendorPattern}: ${body.feedback.slice(0, 80)}`
-      : `${doc?.fileName ?? "Document"}: ${body.feedback.slice(0, 80)}`;
+      : `${doc.fileName}: ${body.feedback.slice(0, 80)}`;
 
     const id = crypto.randomUUID();
     await db.insert(knowledge).values({
       id,
+      userId: user.id,
       kind: body.kind,
       title,
       body: body.feedback,
-      vendorPattern: body.vendorPattern ?? doc?.vendorName ?? null,
+      vendorPattern: body.vendorPattern ?? doc.vendorName ?? null,
       account: body.account ?? null,
       costCenter: body.costCenter ?? null,
-      docType: body.docType ?? doc?.docType ?? null,
+      docType: body.docType ?? doc.docType ?? null,
       tags: [body.kind],
       sourceDocumentId: body.documentId,
     });
-    await embedKnowledge(id);
+    await embedKnowledge(user.id, id);
 
     await logActivity(
+      user.id,
       "success",
       "knowledge_saved",
-      `Learned from ${doc?.fileName ?? body.documentId}`,
+      `Lärde sig från ${doc.fileName}`,
       "knowledge",
       id,
     );
 
     const [created] = await db.select().from(knowledge).where(eq(knowledge.id, id)).limit(1);
     return NextResponse.json(created, { status: 201 });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }

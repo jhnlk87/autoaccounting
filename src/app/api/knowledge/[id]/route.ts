@@ -1,12 +1,12 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { knowledge } from "@/lib/schema";
-import { handleError, parseBody } from "@/lib/api";
+import { parseBody, withUser } from "@/lib/api";
 
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
     const body = await parseBody(
       request,
@@ -21,20 +21,19 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         tags: z.array(z.string()).optional(),
       }),
     );
-    await db.update(knowledge).set(body).where(eq(knowledge.id, id));
+    await db
+      .update(knowledge)
+      .set(body)
+      .where(and(eq(knowledge.id, id), eq(knowledge.userId, user.id)));
     const [updated] = await db.select().from(knowledge).where(eq(knowledge.id, id)).limit(1);
     return NextResponse.json(updated);
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
 
 export async function DELETE(_request: Request, context: { params: Promise<{ id: string }> }) {
-  try {
+  return withUser(async (user) => {
     const { id } = await context.params;
-    await db.delete(knowledge).where(eq(knowledge.id, id));
+    await db.delete(knowledge).where(and(eq(knowledge.id, id), eq(knowledge.userId, user.id)));
     return NextResponse.json({ ok: true });
-  } catch (error) {
-    return handleError(error);
-  }
+  });
 }
