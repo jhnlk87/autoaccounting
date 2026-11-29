@@ -1,0 +1,1 @@
+ALTER TABLE "knowledge" ADD COLUMN "cost_center" text;

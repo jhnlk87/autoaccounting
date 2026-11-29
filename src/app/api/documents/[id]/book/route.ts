@@ -1,0 +1,65 @@
+import { eq } from "drizzle-orm";
+import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
+import { documentLines, documents } from "@/lib/schema";
+import { handleError } from "@/lib/api";
+import { postDocument } from "@/lib/pipeline/process";
+import { logActivity } from "@/lib/pipeline/booking-plan";
+
+/**
+ * Posts a document that a human has reviewed or corrected. The booking is built
+ * from the stored lines, so the edits made in the UI are what gets sent.
+ */
+export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await context.params;
+    const [doc] = await db.select().from(documents).where(eq(documents.id, id)).limit(1);
+    if (!doc) return NextResponse.json({ error: "Document not found" }, { status: 404 });
+
+    const lines = await db.select().from(documentLines).where(eq(documentLines.documentId, id));
+
+    const result = await postDocument(
+      id,
+      {
+        type:
+          doc.docType === "receipt"
+            ? "receipt"
+            : doc.docType === "credit_card" || doc.docType === "statement"
+              ? "credit_card"
+              : doc.docType === "reminder" || doc.docType === "dunning"
+                ? "reminder"
+                : "invoice",
+        vendorName: doc.vendorName ?? "Okänd leverantör",
+        invoiceNumber: doc.invoiceNumber ?? undefined,
+        date: doc.invoiceDate ?? new Date().toISOString().slice(0, 10),
+        dueDate: doc.dueDate ?? undefined,
+        currency: doc.currency ?? "SEK",
+        totalCents: doc.totalCents,
+        vatCents: doc.vatCents,
+        lines: lines.map((line) => ({
+          description: line.description,
+          amountCents: line.amountCents,
+          vatCents: line.vatCents,
+          vatRate: line.vatRate ?? undefined,
+          account: line.account ?? "",
+          costCenter: line.costCenter ?? undefined,
+          note: line.note ?? undefined,
+        })),
+      },
+      undefined,
+    );
+
+    if (result.status === "posted") {
+      await logActivity(
+        "success",
+        "booked_by_hand",
+        `${doc.fileName} posted after review`,
+        "document",
+        id,
+      );
+    }
+    return NextResponse.json(result, { status: result.status === "failed" ? 500 : 200 });
+  } catch (error) {
+    return handleError(error);
+  }
+}
