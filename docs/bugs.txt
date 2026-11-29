@@ -1,0 +1,538 @@
+
+1. Varför MCP-kopplingen ger 401 utan redirect (lib/connectors/mcp.ts)
+
+Din MCP-klient i lib/connectors/mcp.ts är en handskriven JSON-RPC-klient som bara skapar en Authorization: Bearer ...-header om config.accessToken eller config.apiKey redan finns i databasen.
+• Vad som saknas i mcp.ts: När du klickar på "Testa anslutning" skickar ensureSession() ett vanligt POST-anrop utan token till https://spiris.se. När Spiris MCP-server svarar med 401 Unauthorized och en WWW-Authenticate-header kastar rpc() bara ett fel (MCP server replied 401). Det finns ingen OAuth-hantering (RFC 9728 / PKCE), ingen callback-route och inget gränssnitt i app/connectors/page.tsx för att öppna webbläsaren och logga in.
+• Verktygsnamnen i mcp.ts är hårdkodade på engelska: Även när du loggat in letar mcp.ts efter verktyg som heter list_accounts, get_accounts, create_invoice eller create_bill. Spiris MCP-server exponerar andra verktygsnamn (t.ex. relaterade till vouchers, supplierinvoices, accounts), så du behöver antingen se till att du kan välja verktygsnamn i UI:t eller anpassa pickTool() efter Spiris faktiska MCP-schema.
+
+2. Varför "Visma Spiris"-alternativet inte stämmer (lib/connectors/rest.ts & http.ts)
+
+I lib/connectors/rest.ts är vismaConnector byggd med generiska platshållare:
+• Fel standard-URL: Den pekar på https://visma.se i stället för Spiris / Visma eEkonomis riktiga API-adress https://vismaonline.com (eller https://vismaonline.com för sandbox).
+• Fel endpoint-sökvägar: defaultPaths använder /company, /accounts, /suppliers och /vouchers. I Visma eEkonomi / Spiris REST API heter de /v2/companysettings, /v2/accounts, /v2/suppliers och /v2/vouchers (eller /v2/supplierinvoices).
+• Ingen token-förnyelse: Spiris OAuth2-tokens är bara giltiga i 60 minuter. http.ts har stöd för refreshToken, clientId och clientSecret i typen ConnectorConfig, men saknar logik för att automatiskt hämta en ny access_token mot https://vismaonline.com när den gamla går ut.
+
+3. Två konkreta vägar att fixa detta i din app
+
+
+Alternativ A: Lägg till MCP OAuth-flödet (så att det fungerar precis som i Claude)
+
+För att få https://spiris.se att trigga inloggning i webbläsaren behöver du:
+1. Byta ut den handskrivna mcp.ts mot det officiella SDK:t (@modelcontextprotocol/sdk): SDK:t har inbyggt stöd för StreamableHTTPClientTransport och OAuthClientProvider som automatiskt läser 401 + WWW-Authenticate från Spiris MCP-server, hämtar .well-known/oauth-protected-resource och genererar en OAuth-inloggningslänk.
+2. Lägga till en "Logga in / Auktorisera"-knapp i app/connectors/page.tsx: När du väljer MCP-server och klickar på "Anslut med OAuth" (eller om test returnerar en authUrl) öppnar webbläsaren Vismas inloggningssida.
+3. Skapa en callback-route (app/api/connectors/[id]/callback/route.ts): Tar emot code från Visma efter inloggning, byter den mot access_token + refresh_token, sparar dem i connectors.config i databasen och skickar dig tillbaka till /connectors.
+
+Alternativ B: Använd Spiris REST API med OAuth2 (utan MCP)
+
+Om du vill ansluta direkt till Spiris REST API utan MCP:
+1. Skapa en app i Visma Developer Portal (för sandbox) och hämta Client ID och Client Secret.
+2. Uppdatera vismaConnector i lib/connectors/rest.ts till https://vismaonline.com (och /v2/...-sökvägar) samt lägg till ett OAuth2-inloggningsflöde + automatisk token-refresh i lib/connectors/http.ts.
+Vill du att jag skriver den färdiga koden för Alternativ A (MCP med OAuth-inloggning och callback-route) så att du kan koppla https://spiris.se direkt i din app, eller föredrar du Alternativ B (Spiris REST API)?
+
+## FIXES
+
+Här är den färdiga koden för att få MCP med OAuth-inloggning och callback att fungera i din app, följt av en komplett genomgång av hur du registrerar en egen app i Visma Developer Portal för REST API:t.
+
+Del 1: Färdig kod för Alternativ A (MCP med OAuth i Next.js)
+
+Eftersom MCP OAuth (RFC 9728 + PKCE) kräver dynamisk klientregistrering, code verifier-lagring och redirect-hantering är det enklast och säkrast att använda det officiella MCP TypeScript SDK:t (@modelcontextprotocol/sdk).
+
+Steg 1: Installera @modelcontextprotocol/sdk
+
+Kör i din projektmapp:
+bash
+bun add @modelcontextprotocol/sdk
+Använd koden med försiktighet.
+
+Steg 2: Skapa en OAuth-provider som lagrar tokens i din databas (lib/connectors/mcp-oauth.ts)
+
+Den här filen implementerar OAuthClientProvider från SDK:t och sparar client-info, PKCE code_verifier och tokens direkt i kolumnen connectors.config i Drizzle.
+ts
+import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import type {
+  OAuthClientInformationMixed,
+  OAuthClientMetadata,
+  OAuthTokens,
+} from "@modelcontextprotocol/sdk/shared/auth.js";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { connectors } from "@/lib/schema";
+
+export interface StoredMcpConfig {
+  baseUrl?: string;
+  apiKey?: string;
+  accessToken?: string;
+  headers?: Record<string, string>;
+  oauthClientInfo?: OAuthClientInformationMixed;
+  oauthTokens?: OAuthTokens;
+  oauthCodeVerifier?: string;
+  pendingAuthUrl?: string;
+  createTool?: string;
+  accountsTool?: string;
+  vendorsTool?: string;
+}
+
+export class DbMcpOAuthProvider implements OAuthClientProvider {
+  private config: StoredMcpConfig;
+
+  constructor(
+    private connectorId: string,
+    private appOrigin: string,
+    initialConfig: StoredMcpConfig,
+  ) {
+    this.config = { ...initialConfig };
+  }
+
+  get redirectUrl(): string {
+    return `${this.appOrigin}/api/connectors/${this.connectorId}/callback`;
+  }
+
+  get clientMetadata(): OAuthClientMetadata {
+    return {
+      client_name: "Ledger Bot (autoaccounting)",
+      redirect_uris: [this.redirectUrl],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    };
+  }
+
+  async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
+    return this.config.oauthClientInfo;
+  }
+
+  async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {
+    this.config.oauthClientInfo = info;
+    await this.persist();
+  }
+
+  async tokens(): Promise<OAuthTokens | undefined> {
+    return this.config.oauthTokens;
+  }
+
+  async saveTokens(tokens: OAuthTokens): Promise<void> {
+    this.config.oauthTokens = tokens;
+    this.config.accessToken = tokens.access_token;
+    this.config.pendingAuthUrl = undefined;
+    await this.persist();
+  }
+
+  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    // Vi är på servern, så vi sparar URL:en i databasen och skickar den till frontend
+    this.config.pendingAuthUrl = authorizationUrl.toString();
+    await this.persist();
+  }
+
+  async saveCodeVerifier(codeVerifier: string): Promise<void> {
+    this.config.oauthCodeVerifier = codeVerifier;
+    await this.persist();
+  }
+
+  async codeVerifier(): Promise<string> {
+    if (!this.config.oauthCodeVerifier) {
+      throw new Error("Saknar OAuth code_verifier i databasen");
+    }
+    return this.config.oauthCodeVerifier;
+  }
+
+  getPendingAuthUrl(): string | undefined {
+    return this.config.pendingAuthUrl;
+  }
+
+  private async persist(): Promise<void> {
+    await db
+      .update(connectors)
+      .set({ config: this.config as Record<string, unknown> })
+      .where(eq(connectors.id, this.connectorId));
+  }
+}
+Använd koden med försiktighet.
+
+Steg 3: Uppdatera lib/connectors/mcp.ts
+
+Ersätt innehållet i lib/connectors/mcp.ts så att den använder SDK:ts Client och StreamableHTTPClientTransport med DbMcpOAuthProvider:
+ts
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { DbMcpOAuthProvider, type StoredMcpConfig } from "./mcp-oauth";
+import {
+  ConnectorError,
+  type AccountingConnector,
+  type BookingRequest,
+  type BookingResult,
+  type ConnectorAccount,
+  type ConnectorStatus,
+  type ConnectorVendor,
+} from "./types";
+
+export interface McpRuntimeOptions {
+  connectorId: string;
+  appOrigin: string;
+}
+
+function pickTool(
+  tools: { name: string; description?: string }[],
+  wanted: string[],
+  keywords: string[],
+): string | null {
+  for (const want of wanted) {
+    const exact = tools.find((t) => t.name.toLowerCase() === want.toLowerCase());
+    if (exact) return exact.name;
+  }
+  for (const keyword of keywords) {
+    const partial = tools.find((t) => t.name.toLowerCase().includes(keyword.toLowerCase()));
+    if (partial) return partial.name;
+  }
+  return null;
+}
+
+export function mcpConnector(
+  config: StoredMcpConfig,
+  runtime?: McpRuntimeOptions,
+): AccountingConnector & { authUrl?: string } {
+  const url = config.baseUrl?.replace(/\/$/, "") ?? "";
+
+  async function withClient<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+    if (!url) throw new ConnectorError("Ingen MCP-serveradress angiven.", "mcp");
+
+    const authProvider = runtime
+      ? new DbMcpOAuthProvider(runtime.connectorId, runtime.appOrigin, config)
+      : undefined;
+
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      authProvider,
+      requestInit: {
+        headers: {
+          ...(config.headers ?? {}),
+          ...(config.apiKey && !config.oauthTokens
+            ? { Authorization: `Bearer ${config.apiKey}` }
+            : {}),
+        },
+      },
+    });
+
+    const client = new Client({ name: "ledger-bot", version: "1.0.0" });
+
+    try {
+      await client.connect(transport);
+      return await fn(client);
+    } catch (error) {
+      if (error instanceof UnauthorizedError && authProvider?.getPendingAuthUrl()) {
+        const err = new ConnectorError("Inloggning krävs hos MCP-servern.", "mcp", 401, {
+          authUrl: authProvider.getPendingAuthUrl(),
+        });
+        throw err;
+      }
+      throw error;
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  const status = async (): Promise<ConnectorStatus & { authUrl?: string }> => {
+    if (!url) return { ok: false, message: "Ingen MCP-serveradress angiven." };
+    try {
+      const list = await withClient(async (client) => {
+        const res = await client.listTools();
+        return res.tools;
+      });
+      return {
+        ok: true,
+        message: `Ansluten till MCP-server (${list.length} verktyg: ${list.map((t) => t.name).join(", ")})`,
+      };
+    } catch (error) {
+      if (error instanceof ConnectorError && error.status === 401) {
+        const authUrl = (error.body as { authUrl?: string } | undefined)?.authUrl;
+        return {
+          ok: false,
+          message: "Inloggning krävs. Klicka på Logga in för att auktorisera.",
+          authUrl,
+        };
+      }
+      return {
+        ok: false,
+        message: `MCP-fel: ${(error as Error).message}`,
+      };
+    }
+  };
+
+  const listAccounts = async (): Promise<ConnectorAccount[]> => {
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.accountsTool ?? pickTool(tools, ["list_accounts", "get_accounts"], ["account"]);
+      if (!name) return [];
+      const result = await client.callTool({ name, arguments: {} });
+      return parseAccounts(result);
+    });
+  };
+
+  const listVendors = async (): Promise<ConnectorVendor[]> => {
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.vendorsTool ??
+        pickTool(tools, ["list_vendors", "get_vendors", "list_suppliers"], ["vendor", "supplier"]);
+      if (!name) return [];
+      const result = await client.callTool({ name, arguments: {} });
+      return parseVendors(result);
+    });
+  };
+
+  const createBooking = async (request: BookingRequest): Promise<BookingResult> => {
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.createTool ??
+        pickTool(
+          tools,
+          ["create_voucher", "create_supplier_invoice", "create_invoice", "create_bill"],
+          ["voucher", "invoice", "bill"],
+        );
+      if (!name) {
+        throw new ConnectorError(
+          `MCP-servern saknar bokföringsverktyg (hittade: ${tools.map((t) => t.name).join(", ") || "inga"})`,
+          "mcp",
+        );
+      }
+      const result = await client.callTool({
+        name,
+        arguments: {
+          type: request.type,
+          vendor: request.vendor,
+          invoiceNumber: request.invoiceNumber,
+          date: request.date,
+          dueDate: request.dueDate,
+          currency: request.currency,
+          total: request.totalCents / 100,
+          vat: request.vatCents / 100,
+          lines: request.lines.map((l) => ({
+            description: l.description,
+            amount: l.amountCents / 100,
+            vat: l.vatCents / 100,
+            vatRate: l.vatRate,
+            account: l.account,
+            costCenter: l.costCenter,
+          })),
+          reference: request.reference,
+        },
+      });
+      return {
+        externalId: extractId(result) ?? `mcp-${Date.now()}`,
+        raw: result,
+      };
+    });
+  };
+
+  return { provider: "mcp", label: "MCP server", status, listAccounts, listVendors, createBooking };
+}
+
+function toolContent(result: unknown): string {
+  const r = result as { content?: { type?: string; text?: string }[]; structuredContent?: unknown };
+  if (r?.structuredContent) return JSON.stringify(r.structuredContent);
+  return (r?.content ?? [])
+    .filter((c) => c.type === "text")
+    .map((c) => c.text ?? "")
+    .join("\n");
+}
+
+function extractId(result: unknown): string | undefined {
+  const raw = toolContent(result);
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const id = parsed.id ?? parsed.documentId ?? parsed.invoiceId ?? parsed.number;
+    return id !== undefined ? String(id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAccounts(result: unknown): ConnectorAccount[] {
+  const raw = toolContent(result);
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : ((parsed as Record<string, unknown>)?.accounts as unknown[]) ?? [];
+    return (rows as Record<string, unknown>[]).map((r) => ({
+      code: String(r.number ?? r.code ?? r.account ?? ""),
+      name: String(r.name ?? r.description ?? ""),
+      type: String(r.type ?? "expense").toLowerCase(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function parseVendors(result: unknown): ConnectorVendor[] {
+  const raw = toolContent(result);
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : ((parsed as Record<string, unknown>)?.vendors as unknown[]) ?? [];
+    return (rows as Record<string, unknown>[]).map((r) => ({
+      externalId: String(r.id ?? r.customerId ?? r.number ?? ""),
+      name: String(r.name ?? ""),
+    }));
+  } catch {
+    return [];
+  }
+}
+Använd koden med försiktighet.
+
+Steg 4: Skicka med appOrigin i lib/connectors/registry.ts och test/route.ts
+
+Uppdatera buildConnector i lib/connectors/registry.ts:
+ts
+export function buildConnector(row: Connector, appOrigin?: string): AccountingConnector {
+  const config = row.config as ConnectorConfig;
+  switch (row.provider) {
+    case "fortnox":
+      return fortnoxConnector(config);
+    case "speedledger":
+      return speedledgerConnector(config);
+    case "bookio":
+      return bookioConnector(config);
+    case "visma":
+      return vismaConnector(config);
+    case "mcp":
+      return mcpConnector(config, {
+        connectorId: row.id,
+        appOrigin: appOrigin ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
+      });
+    default:
+      throw new Error(`Unknown connector provider: ${row.provider}`);
+  }
+}
+Använd koden med försiktighet.
+Och i app/api/connectors/[id]/test/route.ts, skicka med request.nextUrl.origin (eller new URL(request.url).origin):
+ts
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await context.params;
+    const [row] = await db.select().from(connectors).where(eq(connectors.id, id)).limit(1);
+    if (!row) return NextResponse.json({ error: "Connector not found" }, { status: 404 });
+
+    const origin = new URL(request.url).origin;
+    let status: { ok: boolean; message: string; authUrl?: string } = {
+      ok: false,
+      message: "Could not reach the accounting system",
+    };
+    try {
+      status = await buildConnector(row, origin).status();
+    } catch (error) {
+      status = { ok: false, message: (error as Error).message };
+    }
+
+    await db
+      .update(connectors)
+      .set({
+        status: status.ok ? "ok" : "error",
+        statusMessage: status.message,
+        lastCheckedAt: new Date(),
+      })
+      .where(eq(connectors.id, id));
+
+    return NextResponse.json(status);
+  } catch (error) {
+    return handleError(error);
+  }
+}
+Använd koden med försiktighet.
+
+Steg 5: Skapa OAuth callback-routen (app/api/connectors/[id]/callback/route.ts)
+
+Skapa den nya filen app/api/connectors/[id]/callback/route.ts. När du loggat in hos Visma i webbläsaren skickas du hit med ?code=..., och SDK:t slutför tokenbytet automatiskt:
+ts
+import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
+import { eq } from "drizzle-orm";
+import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
+import { DbMcpOAuthProvider, type StoredMcpConfig } from "@/lib/connectors/mcp-oauth";
+import { connectors } from "@/lib/schema";
+
+export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
+  const { id } = await context.params;
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code");
+  const oauthError = url.searchParams.get("error");
+
+  if (oauthError) {
+    return NextResponse.redirect(`${url.origin}/connectors?oauthError=${encodeURIComponent(oauthError)}`);
+  }
+  if (!code) {
+    return NextResponse.redirect(`${url.origin}/connectors?oauthError=missing_code`);
+  }
+
+  const [row] = await db.select().from(connectors).where(eq(connectors.id, id)).limit(1);
+  if (!row || !row.baseUrl) {
+    return NextResponse.redirect(`${url.origin}/connectors?oauthError=connector_not_found`);
+  }
+
+  const config = row.config as StoredMcpConfig;
+  const provider = new DbMcpOAuthProvider(id, url.origin, config);
+
+  try {
+    const result = await auth(provider, {
+      serverUrl: row.baseUrl,
+      authorizationCode: code,
+    });
+
+    if (result === "AUTHORIZED") {
+      await db
+        .update(connectors)
+        .set({
+          status: "ok",
+          statusMessage: "Inloggad via OAuth. Klicka på Testa anslutning för att verifiera.",
+          lastCheckedAt: new Date(),
+        })
+        .where(eq(connectors.id, id));
+    }
+    return NextResponse.redirect(`${url.origin}/connectors`);
+  } catch (error) {
+    const msg = (error as Error).message;
+    await db
+      .update(connectors)
+      .set({ status: "error", statusMessage: `OAuth-fel: ${msg}` })
+      .where(eq(connectors.id, id));
+    return NextResponse.redirect(`${url.origin}/connectors?oauthError=${encodeURIComponent(msg)}`);
+  }
+}
+Använd koden med försiktighet.
+
+Steg 6: Uppdatera test() i app/connectors/page.tsx så att den öppnar inloggningen
+
+I app/connectors/page.tsx, uppdatera funktionen test:
+ts
+  async function test(connector: Connector) {
+    setBusy(`${connector.id}:test`);
+    try {
+      const res = await fetch(`/api/connectors/${connector.id}/test`, { method: "POST" });
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        authUrl?: string;
+      };
+      if (!res.ok) throw new Error(body.error ?? "Kontrollen misslyckades");
+
+      if (body.authUrl) {
+        toast.info("Skickar dig till inloggning…");
+        window.location.href = body.authUrl;
+        return;
+      }
+
+      if (body.ok) toast.success(body.message ?? "Ansluten");
+      else toast.error(body.message ?? "Kunde inte ansluta");
+      await refresh();
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+Använd koden med försiktighet.
+Så här fungerar det nu: När du skapar MCP-kopplingen med https://spiris.se och klickar på Testa anslutning, får backend 401 från Spiris, registrerar din app dynamiskt via RFC 9728, skickar tillbaka authUrl till webbläsaren och dirigerar dig till Vismas inloggningssida. Efter inloggning hamnar du tillbaka på /connectors med sparad access_token och refresh_token.

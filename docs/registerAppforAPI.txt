@@ -1,0 +1,72 @@
+
+Del 2: Så här ansluter du egna appar till Spiris / Visma eEkonomi REST API
+
+Att registrera en app i Visma Developer Portal känns ofta förvirrande eftersom de använder egna termer för standardiserade OAuth2-fält. Här är exakt vad varje fält betyder och hur hela flödet hänger ihop.
+
+1. Skapa applikationen i Visma Developer Portal
+
+Gå till Visma Developer Portal, logga in med ditt utvecklarkonto och välj My Applications -> New Application.
+Fyll i fälten så här:
+
+Fält i Developer Portal	Vad det betyder	Vad du ska fylla i
+Application Name	Namnet som visas för användaren på samtyckesskärmen ("Godkänn att X får åtkomst...").	T.ex. Autoaccounting Dev
+Client ID	Ditt publika app-ID (som ett användarnamn för din app).	Fylls i automatiskt eller väljs av dig (t.ex. autoaccounting_dev).
+Client Secret	Appens lösenord. Visas bara en enda gång när du skapar den.	Kopiera och spara direkt i .env som VISMA_CLIENT_SECRET.
+Redirect URI(s)	Den exakta adressen i din app som Visma får skicka tillbaka användaren till efter inloggning.	http://localhost:3000/api/connectors/visma/callback (måste matcha exakt på tecknet!).
+API / Product	Vilket Visma-system du vill prata med.	Välj Visma eAccounting (det är det tekniska API-namnet för Spiris).
+Scopes	Vilka rättigheter din app ber om.	Kryssa i: ea:api (grundåtkomst till API:t), ea:accounting (skapa verifikationer/fakturor), offline_access (viktigt! Utan denna får du ingen refresh_token och användaren måste logga in var 60:e minut).
+
+
+2. Vilka adresser (URL:er) som gäller
+
+Visma använder olika adresser för själva inloggningen (Identity) och för bokföringsdatan (eAccounting API), samt skiljer på Sandbox och Produktion:
+
+För Sandbox (testmiljö):
+
+• Authorize URL (dit du skickar användaren för inloggning):
+https://vismaonline.com
+• Token URL (dit din server skickar code eller refresh_token):
+https://vismaonline.com
+• API Base URL (dit du skickar bokföringsanrop, t.ex. /v2/accounts):
+https://vismaonline.com
+
+För Produktion (skarpt läge):
+
+• Authorize URL: https://vismaonline.com
+• Token URL: https://vismaonline.com
+• API Base URL: https://vismaonline.com
+
+3. Hur OAuth2-flödet fungerar steg för steg i kod
+
+När du ska koppla din app via REST API (utan MCP) sker tre steg:
+1. Steg 1: Skicka användaren till Visma (GET-länk)
+Din app skickar användaren till:text
+https://identity-sandbox.test.vismaonline.com/connect/authorize?
+  client_id=DITT_CLIENT_ID&
+  redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fconnectors%2Fvisma%2Fcallback&
+  response_type=code&
+  scope=ea%3Aapi%20ea%3Aaccounting%20offline_access&
+  state=en_slumpad_strang
+Använd koden med försiktighet.
+2. Steg 2: Byt code mot access_token + refresh_token (POST från din server)
+När användaren loggat in studsar webbläsaren tillbaka till din Redirect URI med ?code=ABC123. Din backend gör då ett POST-anrop (med application/x-www-form-urlencoded):ts
+const res = await fetch("https://vismaonline.com", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/x-www-form-urlencoded",
+    Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+  },
+  body: new URLSearchParams({
+    grant_type: "authorization_code",
+    code: codeFromQuery,
+    redirect_uri: "http://localhost:3000/api/connectors/visma/callback",
+  }),
+});
+// Svaret innehåller: { access_token, refresh_token, expires_in: 3600 }
+Använd koden med försiktighet.
+3. Steg 3: Anropa REST API:t och förnya token automatiskt
+Nu skickar du Authorization: Bearer <access_token> till t.ex. https://vismaonline.com.
+När 60 minuter har gått (401 Unauthorized eller expires_at passerat) gör din server exakt samma POST till /connect/token, fast med grant_type: "refresh_token" och refresh_token: sparadRefreshToken, och sparar den nya access_token (och den nya refresh_token, eftersom Visma roterar refresh tokens vid varje användning!).
+Testa att lägga in MCP OAuth-koden ovan först! Om du vill kan jag sedan hjälpa dig med:
+• Felsökning av verktygsnamnen när du väl loggat in på https://spiris.se och ser vilka verktyg Spiris MCP-server listar
+• Färdig kod för Visma REST API (rest.ts + http.ts) med automatisk token-refresh om du vill ha det som backup

@@ -89,8 +89,20 @@ export default function ConnectorsPage() {
     setBusy(`${connector.id}:test`);
     try {
       const res = await fetch(`/api/connectors/${connector.id}/test`, { method: "POST" });
-      const body = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        authUrl?: string;
+      };
       if (!res.ok) throw new Error(body.error ?? "Kontrollen misslyckades");
+
+      if (body.authUrl) {
+        toast.info("Skickar dig till inloggning…");
+        window.location.href = body.authUrl;
+        return;
+      }
+
       if (body.ok) toast.success(body.message ?? "Ansluten");
       else toast.error(body.message ?? "Kunde inte ansluta");
       await refresh();
@@ -100,6 +112,7 @@ export default function ConnectorsPage() {
       setBusy(null);
     }
   }
+
 
   async function sync(connector: Connector) {
     setBusy(`${connector.id}:sync`);

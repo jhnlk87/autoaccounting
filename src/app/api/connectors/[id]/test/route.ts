@@ -6,15 +6,19 @@ import { handleError } from "@/lib/api";
 import { buildConnector } from "@/lib/connectors/registry";
 
 /** Checks the credentials against the accounting system and stores the result. */
-export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await context.params;
     const [row] = await db.select().from(connectors).where(eq(connectors.id, id)).limit(1);
     if (!row) return NextResponse.json({ error: "Connector not found" }, { status: 404 });
 
-    let status = { ok: false, message: "Could not reach the accounting system" };
+    const origin = new URL(request.url).origin;
+    let status: { ok: boolean; message: string; authUrl?: string } = {
+      ok: false,
+      message: "Could not reach the accounting system",
+    };
     try {
-      status = await buildConnector(row).status();
+      status = await buildConnector(row, origin).status();
     } catch (error) {
       status = { ok: false, message: (error as Error).message };
     }
@@ -33,3 +37,4 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
     return handleError(error);
   }
 }
+

@@ -14,7 +14,7 @@ export const providerLabels: Record<string, string> = {
   mcp: "MCP server",
 };
 
-export function buildConnector(row: Connector): AccountingConnector {
+export function buildConnector(row: Connector, appOrigin?: string): AccountingConnector {
   const config = row.config as ConnectorConfig;
   switch (row.provider) {
     case "fortnox":
@@ -26,11 +26,15 @@ export function buildConnector(row: Connector): AccountingConnector {
     case "visma":
       return vismaConnector(config);
     case "mcp":
-      return mcpConnector(config);
+      return mcpConnector(config, {
+        connectorId: row.id,
+        appOrigin: appOrigin ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
+      });
     default:
       throw new Error(`Unknown connector provider: ${row.provider}`);
   }
 }
+
 
 export async function getConnectors(): Promise<Connector[]> {
   return db.select().from(connectors);

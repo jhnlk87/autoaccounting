@@ -1,4 +1,7 @@
-import { z } from "zod";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { DbMcpOAuthProvider, type StoredMcpConfig } from "./mcp-oauth";
 import {
   ConnectorError,
   type AccountingConnector,
@@ -9,84 +12,10 @@ import {
   type ConnectorVendor,
 } from "./types";
 
-const MCP_VERSION = "2024-11-05";
-
-export interface McpConfig {
-  baseUrl?: string;
-  apiKey?: string;
-  accessToken?: string;
-  headers?: Record<string, string>;
-  /** Tool name to use for creating a bill. Auto-detected when omitted. */
-  createTool?: string;
-  /** Tool name to use for listing accounts. */
-  accountsTool?: string;
-  /** Tool name to use for listing vendors. */
-  vendorsTool?: string;
+export interface McpRuntimeOptions {
+  connectorId: string;
+  appOrigin: string;
 }
-
-interface JsonRpcResponse<T> {
-  jsonrpc: string;
-  id: number | string;
-  result?: T;
-  error?: { code: number; message: string; data?: unknown };
-}
-
-async function rpc<T>(
-  url: string,
-  method: string,
-  params: unknown,
-  headers: Record<string, string>,
-  sessionId?: string,
-): Promise<T> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
-      ...headers,
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: `${method}-${Date.now()}`, method, params }),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new ConnectorError(
-      `MCP server replied ${res.status}: ${text.slice(0, 200)}`,
-      "mcp",
-      res.status,
-    );
-  }
-  const parsed = parseRpcBody(text);
-  const body = parsed as JsonRpcResponse<T>;
-  if (body.error) {
-    throw new ConnectorError(body.error.message, "mcp", body.error.code, body.error.data);
-  }
-  return body.result as T;
-}
-
-function parseRpcBody(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("{")) return JSON.parse(trimmed);
-  // Streamable HTTP may answer with server sent events.
-  const lines = trimmed.split("\n");
-  for (const line of lines) {
-    if (line.startsWith("data:")) {
-      return JSON.parse(line.slice(5).trim());
-    }
-  }
-  return JSON.parse(trimmed);
-}
-
-const toolListSchema = z.object({
-  tools: z.array(
-    z.object({
-      name: z.string(),
-      description: z.string().optional(),
-      inputSchema: z.record(z.string(), z.unknown()).optional(),
-    }),
-  ),
-});
 
 function pickTool(
   tools: { name: string; description?: string }[],
@@ -104,127 +33,142 @@ function pickTool(
   return null;
 }
 
-export function mcpConnector(config: McpConfig): AccountingConnector {
+export function mcpConnector(
+  config: StoredMcpConfig,
+  runtime?: McpRuntimeOptions,
+): AccountingConnector & { authUrl?: string } {
   const url = config.baseUrl?.replace(/\/$/, "") ?? "";
-  const headers: Record<string, string> = {
-    ...(config.headers ?? {}),
-  };
-  if (config.apiKey || config.accessToken) {
-    headers.Authorization = `Bearer ${config.accessToken ?? config.apiKey}`;
-  }
 
-  let sessionId: string | undefined;
+  async function withClient<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+    if (!url) throw new ConnectorError("Ingen MCP-serveradress angiven.", "mcp");
 
-  async function ensureSession(): Promise<void> {
-    if (sessionId) return;
-    if (!url) return;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        ...headers,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: "init",
-        method: "initialize",
-        params: {
-          protocolVersion: MCP_VERSION,
-          capabilities: {},
-          clientInfo: { name: "ledger-bot", version: "1.0.0" },
+    const authProvider = runtime
+      ? new DbMcpOAuthProvider(runtime.connectorId, runtime.appOrigin, config)
+      : undefined;
+
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      authProvider,
+      requestInit: {
+        headers: {
+          ...(config.headers ?? {}),
+          ...(config.apiKey && !config.oauthTokens
+            ? { Authorization: `Bearer ${config.apiKey}` }
+            : {}),
         },
-      }),
+      },
     });
-    sessionId = res.headers.get("mcp-session-id") ?? undefined;
-    await res.text().catch(() => "");
-  }
 
-  async function tools(): Promise<{ name: string; description?: string }[]> {
-    await ensureSession();
-    const result = await rpc<unknown>(url, "tools/list", {}, headers, sessionId);
-    return toolListSchema.parse(result).tools;
-  }
+    const client = new Client({ name: "ledger-bot", version: "1.0.0" });
 
-  async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-    await ensureSession();
-    return rpc<unknown>(
-      url,
-      "tools/call",
-      { name, arguments: args },
-      headers,
-      sessionId,
-    );
-  }
-
-  const status = async (): Promise<ConnectorStatus> => {
-    if (!url) return { ok: false, message: "No MCP server URL configured." };
     try {
-      const list = await tools();
-      return { ok: true, message: `MCP server reachable, ${list.length} tools available.` };
+      await client.connect(transport);
+      return await fn(client);
     } catch (error) {
+      if (error instanceof UnauthorizedError && authProvider?.getPendingAuthUrl()) {
+        const err = new ConnectorError("Inloggning krävs hos MCP-servern.", "mcp", 401, {
+          authUrl: authProvider.getPendingAuthUrl(),
+        });
+        throw err;
+      }
+      throw error;
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  const status = async (): Promise<ConnectorStatus & { authUrl?: string }> => {
+    if (!url) return { ok: false, message: "Ingen MCP-serveradress angiven." };
+    try {
+      const list = await withClient(async (client) => {
+        const res = await client.listTools();
+        return res.tools;
+      });
+      return {
+        ok: true,
+        message: `Ansluten till MCP-server (${list.length} verktyg: ${list.map((t) => t.name).join(", ")})`,
+      };
+    } catch (error) {
+      if (error instanceof ConnectorError && error.status === 401) {
+        const authUrl = (error.body as { authUrl?: string } | undefined)?.authUrl;
+        return {
+          ok: false,
+          message: "Inloggning krävs. Klicka på Logga in för att auktorisera.",
+          authUrl,
+        };
+      }
       return {
         ok: false,
-        message: `MCP server error: ${(error as Error).message}`,
+        message: `MCP-fel: ${(error as Error).message}`,
       };
     }
   };
 
   const listAccounts = async (): Promise<ConnectorAccount[]> => {
-    const list = await tools();
-    const name = config.accountsTool ?? pickTool(list, ["list_accounts", "get_accounts"], ["account"]);
-    if (!name) return [];
-    const result = await callTool(name, {});
-    return parseAccounts(result);
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.accountsTool ?? pickTool(tools, ["list_accounts", "get_accounts"], ["account"]);
+      if (!name) return [];
+      const result = await client.callTool({ name, arguments: {} });
+      return parseAccounts(result);
+    });
   };
 
   const listVendors = async (): Promise<ConnectorVendor[]> => {
-    const list = await tools();
-    const name =
-      config.vendorsTool ?? pickTool(list, ["list_vendors", "get_vendors", "list_suppliers"], ["vendor", "supplier"]);
-    if (!name) return [];
-    const result = await callTool(name, {});
-    return parseVendors(result);
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.vendorsTool ??
+        pickTool(tools, ["list_vendors", "get_vendors", "list_suppliers"], ["vendor", "supplier"]);
+      if (!name) return [];
+      const result = await client.callTool({ name, arguments: {} });
+      return parseVendors(result);
+    });
   };
 
   const createBooking = async (request: BookingRequest): Promise<BookingResult> => {
-    const list = await tools();
-    const name =
-      config.createTool ??
-      pickTool(
-        list,
-        ["create_invoice", "create_bill", "post_invoice", "create_accounting_document"],
-        ["create_invoice", "create_bill", "post_invoice"],
-      );
-    if (!name) {
-      throw new ConnectorError(
-        `The MCP server exposes no invoice tool (found: ${list.map((t) => t.name).join(", ") || "none"})`,
-        "mcp",
-      );
-    }
-    const result = await callTool(name, {
-      type: request.type,
-      vendor: request.vendor,
-      invoiceNumber: request.invoiceNumber,
-      date: request.date,
-      dueDate: request.dueDate,
-      currency: request.currency,
-      total: request.totalCents / 100,
-      vat: request.vatCents / 100,
-      lines: request.lines.map((l) => ({
-        description: l.description,
-        amount: l.amountCents / 100,
-        vat: l.vatCents / 100,
-        vatRate: l.vatRate,
-        account: l.account,
-        costCenter: l.costCenter,
-      })),
-      reference: request.reference,
+    return withClient(async (client) => {
+      const { tools } = await client.listTools();
+      const name =
+        config.createTool ??
+        pickTool(
+          tools,
+          ["create_voucher", "create_supplier_invoice", "create_invoice", "create_bill"],
+          ["voucher", "invoice", "bill"],
+        );
+      if (!name) {
+        throw new ConnectorError(
+          `MCP-servern saknar bokföringsverktyg (hittade: ${tools.map((t) => t.name).join(", ") || "inga"})`,
+          "mcp",
+        );
+      }
+      const result = await client.callTool({
+        name,
+        arguments: {
+          type: request.type,
+          vendor: request.vendor,
+          invoiceNumber: request.invoiceNumber,
+          date: request.date,
+          dueDate: request.dueDate,
+          currency: request.currency,
+          total: request.totalCents / 100,
+          vat: request.vatCents / 100,
+          lines: request.lines.map((l) => ({
+            description: l.description,
+            amount: l.amountCents / 100,
+            vat: l.vatCents / 100,
+            vatRate: l.vatRate,
+            account: l.account,
+            costCenter: l.costCenter,
+          })),
+          reference: request.reference,
+        },
+      });
+      return {
+        externalId: extractId(result) ?? `mcp-${Date.now()}`,
+        raw: result,
+      };
     });
-    return {
-      externalId: extractId(result) ?? `mcp-${Date.now()}`,
-      raw: result,
-    };
   };
 
   return { provider: "mcp", label: "MCP server", status, listAccounts, listVendors, createBooking };
@@ -233,11 +177,10 @@ export function mcpConnector(config: McpConfig): AccountingConnector {
 function toolContent(result: unknown): string {
   const r = result as { content?: { type?: string; text?: string }[]; structuredContent?: unknown };
   if (r?.structuredContent) return JSON.stringify(r.structuredContent);
-  const text = (r?.content ?? [])
+  return (r?.content ?? [])
     .filter((c) => c.type === "text")
     .map((c) => c.text ?? "")
     .join("\n");
-  return text;
 }
 
 function extractId(result: unknown): string | undefined {
